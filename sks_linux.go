@@ -17,6 +17,8 @@
 package sks
 
 import (
+	"crypto"
+	"crypto/elliptic"
 	"errors"
 	"fmt"
 
@@ -42,7 +44,11 @@ func getCryptoProcessor() (linux.Cryptoprocessor, error) {
 // genKeyPair creates a key with the given label and tag
 // Returns public key raw data.
 // tag, useBiometrics, and accessibleWhenUnlockedOnly are ignored
-func genKeyPair(label, tag string, _, _ bool) ([]byte, error) {
+func genKeyPair(label, tag string, curve elliptic.Curve, _, _ bool) ([]byte, error) {
+	if curve != elliptic.P256() {
+		return nil, fmt.Errorf(ErrGenKeyPair, label, tag, fmt.Errorf("curve %s not supported on linux", curve.Params().Name))
+	}
+
 	tpm, err := getCryptoProcessor()
 	if err != nil {
 		return nil, fmt.Errorf(ErrGenKeyPair, label, tag, err)
@@ -82,8 +88,8 @@ func attestKey(label, tag string, attestor attest.Attestor) (*attest.Resp, error
 
 // signWithKey signs arbitrary data pointed to by data with the key described by
 // label and tag. Returns the signed data.
-// tag and hash are not used.
-func signWithKey(label, tag string, _, data []byte) ([]byte, error) {
+// tag, hash, and hashFunc are not used.
+func signWithKey(label, tag string, _, data []byte, _ crypto.Hash) ([]byte, error) {
 	tpm, err := getCryptoProcessor()
 	if err != nil {
 		return nil, fmt.Errorf(ErrSignWithKey, label, tag, err)

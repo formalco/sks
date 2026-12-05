@@ -17,16 +17,18 @@
 package sks
 
 import (
+	"crypto"
+	"crypto/elliptic"
 	"fmt"
 
 	"github.com/facebookincubator/sks/attest"
 	"github.com/facebookincubator/sks/macos"
 )
 
-// genKeyPair creates a key with the given label and tag potentially
+// genKeyPair creates a key with the given label, tag, and curve potentially
 // needing biometric authentication. Returns public key raw data.
-func genKeyPair(label, tag string, useBiometrics, accessibleWhenUnlockedOnly bool) ([]byte, error) {
-	res, err := macos.GenKeyPair(label, tag, useBiometrics, accessibleWhenUnlockedOnly)
+func genKeyPair(label, tag string, curve elliptic.Curve, useBiometrics, accessibleWhenUnlockedOnly bool) ([]byte, error) {
+	res, err := macos.GenKeyPair(label, tag, curve.Params().BitSize, useBiometrics, accessibleWhenUnlockedOnly)
 	if err != nil {
 		return nil, fmt.Errorf(ErrGenKeyPair, label, tag, err)
 	}
@@ -37,8 +39,8 @@ func genKeyPair(label, tag string, useBiometrics, accessibleWhenUnlockedOnly boo
 // signWithKey signs arbitrary data pointed to by data with the key described by
 // label and tag. Returns the signed data.
 // hash is the SHA1 of the key. Can be nil
-func signWithKey(label, tag string, hash, data []byte) ([]byte, error) {
-	res, err := macos.SignWithKey(label, tag, hash, data)
+func signWithKey(label, tag string, hash, data []byte, hashFunc crypto.Hash) ([]byte, error) {
+	res, err := macos.SignWithKey(label, tag, hash, data, hashFunc)
 	if err != nil {
 		return nil, fmt.Errorf(ErrSignWithKey, label, tag, err)
 	}

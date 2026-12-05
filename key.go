@@ -15,6 +15,7 @@
 package sks
 
 import (
+	"bytes"
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -54,11 +55,35 @@ type Key interface {
 	Close() error
 }
 
-// regularKey is an ECDSA P-256 key whose private portion is stored in SKS
+// regularKey is an ECDSA key (P-256, P-384, or P-521) whose private portion is stored in SKS
 type regularKey struct {
 	pubKey *ecdsa.PublicKey
 	label  string
 	tag    string
+}
+
+// LoadKey returns an existing key backed by SKS given the corresponding label, tag, and hash
+func LoadKey(label, tag string, hash []byte) (Key, error) {
+	pubKey, err := findPubKey(label, tag, hash)
+	if err != nil {
+		return nil, err
+	}
+	if pubKey == nil {
+		return nil, fmt.Errorf(ErrFindPubKeyNil, label, tag)
+	}
+	ecPub, err := rawToEcdsa(pubKey)
+	if err != nil {
+		return nil, err
+	}
+	k := &regularKey{
+		pubKey: ecPub,
+		label:  label,
+		tag:    tag,
+	}
+	if len(hash) > 0 && !bytes.Equal(k.Hash(), hash) {
+		return nil, fmt.Errorf(ErrFindPubKeyNil, label, tag)
+	}
+	return k, nil
 }
 
 // AttestKey will attest the provided SKS key
@@ -66,25 +91,44 @@ func AttestKey(label, tag string, attestor attest.Attestor) (*attest.Resp, error
 	return attestKey(label, tag, attestor)
 }
 
-// NewKey returns a new key backed by SKS given the corresponding label and tag
-// useBiometrics and accessibleWhenUnlockedOnly are not taken into account if the key already exist
+// NewKey returns a new ECDSA P-256 key backed by SKS given the corresponding label and tag.
+// useBiometrics and accessibleWhenUnlockedOnly are not taken into account if the key already exists.
 func NewKey(label, tag string, useBiometrics, accessibleWhenUnlockedOnly bool, hash []byte) (Key, error) {
+	return NewKeyWithCurve(label, tag, elliptic.P256(), useBiometrics, accessibleWhenUnlockedOnly, hash)
+}
+
+// NewKeyWithCurve returns a key backed by SKS for the given label and tag, generating one on the
+// requested ECDSA curve (elliptic.P256(), elliptic.P384(), or elliptic.P521()) if no matching key exists yet.
+// curve, useBiometrics, and accessibleWhenUnlockedOnly are not taken into account if the key already exists.
+func NewKeyWithCurve(label, tag string, curve elliptic.Curve, useBiometrics, accessibleWhenUnlockedOnly bool, hash []byte) (Key, error) {
+	if curve != elliptic.P256() && curve != elliptic.P384() && curve != elliptic.P521() {
+		return nil, fmt.Errorf("sks: unsupported curve %v", curve)
+	}
+
 	if pubKey, err := findPubKey(label, tag, hash); err != nil {
 		return nil, err
 	} else if pubKey != nil {
+		ecPub, err := rawToEcdsa(pubKey)
+		if err != nil {
+			return nil, err
+		}
 		return &regularKey{
-			pubKey: rawToEcdsa(pubKey),
+			pubKey: ecPub,
 			label:  label,
 			tag:    tag,
 		}, nil
 	}
 
-	pubKey, err := genKeyPair(label, tag, useBiometrics, accessibleWhenUnlockedOnly)
+	pubKey, err := genKeyPair(label, tag, curve, useBiometrics, accessibleWhenUnlockedOnly)
+	if err != nil {
+		return nil, err
+	}
+	ecPub, err := rawToEcdsa(pubKey)
 	if err != nil {
 		return nil, err
 	}
 	return &regularKey{
-		pubKey: rawToEcdsa(pubKey),
+		pubKey: ecPub,
 		label:  label,
 		tag:    tag,
 	}, nil
@@ -114,13 +158,21 @@ func (k *regularKey) Public() crypto.PublicKey {
 		return nil
 	}
 
-	return rawToEcdsa(pubKey)
+	ecPub, err := rawToEcdsa(pubKey)
+	if err != nil {
+		return nil
+	}
+	return ecPub
 }
 
 // Sign signs the arbitrary data in digest with the key
 // The first argument `rand` is discarded in favour of the internal implementation
-func (k *regularKey) Sign(_ io.Reader, digest []byte, _ crypto.SignerOpts) ([]byte, error) {
-	return signWithKey(k.label, k.tag, k.Hash(), digest)
+func (k *regularKey) Sign(_ io.Reader, digest []byte, opts crypto.SignerOpts) ([]byte, error) {
+	var hashFunc crypto.Hash
+	if opts != nil {
+		hashFunc = opts.HashFunc()
+	}
+	return signWithKey(k.label, k.tag, k.Hash(), digest, hashFunc)
 }
 
 // HashKey returns the SHA1 hash of the key
@@ -172,11 +224,27 @@ func FromLabelTag(labelTag string) Key {
 	return k
 }
 
-// rawToEcdsa turns an ASN.1 encoded byte stream to an ecdsa public key
-// It is assumed that the curve of the key is P-256
-func rawToEcdsa(raw []byte) *ecdsa.PublicKey {
-	ecKey := new(ecdsa.PublicKey)
-	ecKey.Curve = elliptic.P256()
-	ecKey.X, ecKey.Y = elliptic.Unmarshal(ecKey.Curve, raw)
-	return ecKey
+// rawToEcdsa turns an uncompressed EC point (0x04 || X || Y) into an ecdsa public key.
+// P-256 (65 bytes), P-384 (97 bytes), and P-521 (133 bytes) are supported.
+func rawToEcdsa(raw []byte) (*ecdsa.PublicKey, error) {
+	var curve elliptic.Curve
+	switch len(raw) {
+	case 65:
+		curve = elliptic.P256()
+	case 97:
+		curve = elliptic.P384()
+	case 133:
+		curve = elliptic.P521()
+	default:
+		return nil, fmt.Errorf("sks: unsupported raw EC public key length %d", len(raw))
+	}
+	x, y := elliptic.Unmarshal(curve, raw)
+	if x == nil || y == nil {
+		return nil, fmt.Errorf("sks: invalid EC public key bytes for %s", curve.Params().Name)
+	}
+	return &ecdsa.PublicKey{
+		Curve: curve,
+		X:     x,
+		Y:     y,
+	}, nil
 }

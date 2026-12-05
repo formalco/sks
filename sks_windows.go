@@ -21,9 +21,12 @@ import (
 	"crypto/elliptic"
 	"crypto/rsa"
 	"crypto/x509"
+	"encoding/asn1"
 	"errors"
 	"fmt"
+	"math/big"
 	"strings"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 
@@ -122,8 +125,8 @@ func attestKey(label, tag string, attestor attest.Attestor) (*attest.Resp, error
 	return resp, nil
 }
 
-// signWithKey signs arbitrary data pointed to by data with the key described by
-// label and tag. Returns the signed data.
+// signWithKey signs arbitrary data pointed to by digest with the key described by
+// label and tag. Returns the ASN.1 DER-encoded ECDSA signature.
 // tag and key hash are not used.
 func signWithKey(label, tag string, _, digest []byte) ([]byte, error) {
 	cred, err := findPrivateKey(label)
@@ -133,7 +136,70 @@ func signWithKey(label, tag string, _, digest []byte) ([]byte, error) {
 	if cred == nil {
 		return nil, fmt.Errorf("failed to find key with label %q and tag %q", label, tag)
 	}
-	return cred.Sign(nil, digest, nil)
+	sig, err := ncryptSignECDSA(cred, digest)
+	if err != nil {
+		return nil, fmt.Errorf(ErrSignWithKey, label, tag, err)
+	}
+	return sig, nil
+}
+
+// ncryptSignECDSA calls NCryptSignHash directly and splits the returned R||S
+// signature at size/2 rather than len(digest), avoiding certtostore's
+// packECDSASigValue bug when signing digests whose length differs from the
+// curve size.
+func ncryptSignECDSA(cred tpm.Credential, digest []byte) ([]byte, error) {
+	if len(digest) == 0 {
+		return nil, errors.New("empty digest")
+	}
+	key, ok := cred.(*tpm.Key)
+	if !ok {
+		return nil, fmt.Errorf("unexpected key type, got %T, want *certtostore.Key", cred)
+	}
+	nCrypt := windows.MustLoadDLL("ncrypt.dll")
+	nCryptSignHash := nCrypt.MustFindProc("NCryptSignHash")
+	handle := key.TransientTpmHandle()
+
+	var size uint32
+	r, _, err := nCryptSignHash.Call(
+		handle,
+		0,
+		uintptr(unsafe.Pointer(&digest[0])),
+		uintptr(len(digest)),
+		0,
+		0,
+		uintptr(unsafe.Pointer(&size)),
+		0,
+	)
+	if r != 0 {
+		return nil, fmt.Errorf("NCryptSignHash returned %X during size check: %v", r, err)
+	}
+	if size == 0 || size%2 != 0 {
+		return nil, fmt.Errorf("unexpected ECDSA signature size %d", size)
+	}
+
+	buf := make([]byte, size)
+	r, _, err = nCryptSignHash.Call(
+		handle,
+		0,
+		uintptr(unsafe.Pointer(&digest[0])),
+		uintptr(len(digest)),
+		uintptr(unsafe.Pointer(&buf[0])),
+		uintptr(size),
+		uintptr(unsafe.Pointer(&size)),
+		0,
+	)
+	if r != 0 {
+		return nil, fmt.Errorf("NCryptSignHash returned %X during signing: %v", r, err)
+	}
+	if int(size) != len(buf) {
+		return nil, fmt.Errorf("unexpected ECDSA signature length %d, want %d", size, len(buf))
+	}
+
+	half := int(size) / 2
+	return asn1.Marshal(utils.ECCSignature{
+		R: new(big.Int).SetBytes(buf[:half]),
+		S: new(big.Int).SetBytes(buf[half:]),
+	})
 }
 
 // findPubKey returns the raw public key described by label and tag

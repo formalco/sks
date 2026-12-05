@@ -15,6 +15,7 @@
 package sks
 
 import (
+	"bytes"
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -66,11 +67,15 @@ func LoadKey(label, tag string, hash []byte) (Key, error) {
 	if pubKey, err := findPubKey(label, tag, hash); err != nil {
 		return nil, err
 	} else if pubKey != nil {
-		return &regularKey{
+		k := &regularKey{
 			pubKey: rawToEcdsa(pubKey),
 			label:  label,
 			tag:    tag,
-		}, nil
+		}
+		if len(hash) > 0 && !bytes.Equal(k.Hash(), hash) {
+			return nil, fmt.Errorf(ErrFindPubKeyNil, label, tag)
+		}
+		return k, nil
 	}
 
 	return nil, fmt.Errorf(ErrFindPubKeyNil, label, tag)

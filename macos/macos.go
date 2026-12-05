@@ -106,14 +106,23 @@ func GenKeyPair(label, tag string, useBiometrics, accessibleWhenUnlockedOnly boo
 
 	publicKey := C.SecKeyCopyPublicKey(privKey)
 	if publicKey == nilSecKey {
+		deleteSecKeyRef(privKey)
 		return nil, fmt.Errorf("error extracting public key")
 	}
 	defer C.CFRelease(C.CFTypeRef(publicKey))
 
 	keyAttrs := C.SecKeyCopyAttributes(publicKey)
+	if keyAttrs == nilCFDictionary {
+		deleteSecKeyRef(privKey)
+		return nil, fmt.Errorf("error reading public key attributes")
+	}
 	defer C.CFRelease(C.CFTypeRef(keyAttrs))
 
 	publicKeyData := C.CFDataRef(C.CFDictionaryGetValue(keyAttrs, unsafe.Pointer(C.kSecValueData)))
+	if publicKeyData == nilCFData {
+		deleteSecKeyRef(privKey)
+		return nil, fmt.Errorf("error extracting public key data")
+	}
 
 	return C.GoBytes(
 		unsafe.Pointer(C.CFDataGetBytePtr(publicKeyData)),
@@ -158,7 +167,11 @@ func SignWithKey(label, tag string, hash, digest []byte) ([]byte, error) {
 	var eref C.CFErrorRef
 	signature := C.SecKeyCreateSignature(key, C.kSecKeyAlgorithmECDSASignatureDigestX962, cfDigest, &eref)
 	if err := goError(eref); err != nil {
+		C.CFRelease(C.CFTypeRef(eref))
 		return nil, err
+	}
+	if signature == nilCFData {
+		return nil, fmt.Errorf("error creating signature")
 	}
 	defer C.CFRelease(C.CFTypeRef(signature))
 
@@ -166,6 +179,18 @@ func SignWithKey(label, tag string, hash, digest []byte) ([]byte, error) {
 		unsafe.Pointer(C.CFDataGetBytePtr(signature)),
 		C.int(C.CFDataGetLength(signature)),
 	), nil
+}
+
+func deleteSecKeyRef(key C.SecKeyRef) {
+	query, err := newCFDictionary(map[C.CFTypeRef]C.CFTypeRef{
+		C.CFTypeRef(C.kSecClass):    C.CFTypeRef(C.kSecClassKey),
+		C.CFTypeRef(C.kSecValueRef): C.CFTypeRef(key),
+	})
+	if err != nil {
+		return
+	}
+	defer C.CFRelease(C.CFTypeRef(query))
+	C.SecItemDelete(query)
 }
 
 // RemoveKey tries to delete a key identified by label, tag and hash.

@@ -17,6 +17,7 @@
 package sks
 
 import (
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rsa"
@@ -73,17 +74,17 @@ func getWindowsCertStore(label string) (*tpm.WinCertStore, error) {
 	)
 }
 
-// genKeyPair creates a key with the given label and tag
+// genKeyPair creates a key with the given label, tag, and curve.
 // Returns public key raw data.
 // tag, useBiometrics, and accessibleWhenUnlockedOnly are ignored
-func genKeyPair(label, tag string, _, _ bool) ([]byte, error) {
+func genKeyPair(label, tag string, curve elliptic.Curve, _, _ bool) ([]byte, error) {
 	certStore, err := getWindowsCertStore(label)
 	if err != nil {
 		return nil, fmt.Errorf(ErrGenKeyPair, label, tag, err)
 	}
 	key, err := certStore.Generate(tpm.GenerateOpts{
 		Algorithm: tpm.EC,
-		Size:      256,
+		Size:      curve.Params().BitSize,
 	})
 	if err != nil {
 		return nil, fmt.Errorf(ErrGenKeyPair, label, tag, err)
@@ -127,8 +128,8 @@ func attestKey(label, tag string, attestor attest.Attestor) (*attest.Resp, error
 
 // signWithKey signs arbitrary data pointed to by digest with the key described by
 // label and tag. Returns the ASN.1 DER-encoded ECDSA signature.
-// tag and key hash are not used.
-func signWithKey(label, tag string, _, digest []byte) ([]byte, error) {
+// tag, key hash, and hashFunc are not used.
+func signWithKey(label, tag string, _, digest []byte, _ crypto.Hash) ([]byte, error) {
 	cred, err := findPrivateKey(label)
 	if err != nil {
 		return nil, fmt.Errorf(ErrSignWithKey, label, tag, err)
@@ -146,7 +147,7 @@ func signWithKey(label, tag string, _, digest []byte) ([]byte, error) {
 // ncryptSignECDSA calls NCryptSignHash directly and splits the returned R||S
 // signature at size/2 rather than len(digest), avoiding certtostore's
 // packECDSASigValue bug when signing digests whose length differs from the
-// curve size.
+// curve size (e.g. SHA-256 or SHA-512 with a P-384 key).
 func ncryptSignECDSA(cred tpm.Credential, digest []byte) ([]byte, error) {
 	if len(digest) == 0 {
 		return nil, errors.New("empty digest")

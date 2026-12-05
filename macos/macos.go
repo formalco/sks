@@ -25,6 +25,7 @@ package macos
 */
 import "C"
 import (
+	"crypto"
 	"errors"
 	"fmt"
 	"unsafe"
@@ -33,6 +34,7 @@ import (
 const (
 	nilSecKey           C.SecKeyRef           = 0
 	nilCFData           C.CFDataRef           = 0
+	nilCFNumber         C.CFNumberRef         = 0
 	nilCFString         C.CFStringRef         = 0
 	nilCFDictionary     C.CFDictionaryRef     = 0
 	nilCFError          C.CFErrorRef          = 0
@@ -40,11 +42,24 @@ const (
 	nilSecAccessControl C.SecAccessControlRef = 0
 )
 
-// GenKeyPair creates a key with the given label and tag.
+// GenKeyPair creates an ECDSA key of the given size in bits (256, 384, or 521)
+// with the given label and tag.
 // useBiometrics and accessibleWhenUnlockedOnly are ignored,
 // they are present for API compatibility.
 // Returns public key raw data.
-func GenKeyPair(label, tag string, useBiometrics, accessibleWhenUnlockedOnly bool) ([]byte, error) {
+func GenKeyPair(label, tag string, keySizeBits int, useBiometrics, accessibleWhenUnlockedOnly bool) ([]byte, error) {
+	var requiredAlg C.SecKeyAlgorithm
+	switch keySizeBits {
+	case 256:
+		requiredAlg = C.kSecKeyAlgorithmECDSASignatureDigestX962SHA256
+	case 384:
+		requiredAlg = C.kSecKeyAlgorithmECDSASignatureDigestX962SHA384
+	case 521:
+		requiredAlg = C.kSecKeyAlgorithmECDSASignatureDigestX962SHA512
+	default:
+		return nil, fmt.Errorf("unsupported EC key size: %d", keySizeBits)
+	}
+
 	protection := C.kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
 	flags := C.kSecAccessControlPrivateKeyUsage
 
@@ -59,6 +74,12 @@ func GenKeyPair(label, tag string, useBiometrics, accessibleWhenUnlockedOnly boo
 		return nil, err
 	}
 	defer C.CFRelease(C.CFTypeRef(cfLabel))
+
+	cfKeySize, err := newCFNumber(keySizeBits)
+	if err != nil {
+		return nil, err
+	}
+	defer C.CFRelease(C.CFTypeRef(cfKeySize))
 
 	var eref C.CFErrorRef
 	access := C.SecAccessControlCreateWithFlags(
@@ -84,10 +105,11 @@ func GenKeyPair(label, tag string, useBiometrics, accessibleWhenUnlockedOnly boo
 	defer C.CFRelease(C.CFTypeRef(privKeyAttrs))
 
 	attrs, err := newCFDictionary(map[C.CFTypeRef]C.CFTypeRef{
-		C.CFTypeRef(C.kSecAttrLabel):       C.CFTypeRef(cfLabel),
-		C.CFTypeRef(C.kSecAttrTokenID):     C.CFTypeRef(C.kSecAttrTokenIDSecureEnclave),
-		C.CFTypeRef(C.kSecAttrKeyType):     C.CFTypeRef(C.kSecAttrKeyTypeEC),
-		C.CFTypeRef(C.kSecPrivateKeyAttrs): C.CFTypeRef(privKeyAttrs),
+		C.CFTypeRef(C.kSecAttrLabel):         C.CFTypeRef(cfLabel),
+		C.CFTypeRef(C.kSecAttrTokenID):       C.CFTypeRef(C.kSecAttrTokenIDSecureEnclave),
+		C.CFTypeRef(C.kSecAttrKeyType):       C.CFTypeRef(C.kSecAttrKeyTypeECSECPrimeRandom),
+		C.CFTypeRef(C.kSecAttrKeySizeInBits): C.CFTypeRef(cfKeySize),
+		C.CFTypeRef(C.kSecPrivateKeyAttrs):   C.CFTypeRef(privKeyAttrs),
 	})
 	if err != nil {
 		return nil, err
@@ -103,6 +125,11 @@ func GenKeyPair(label, tag string, useBiometrics, accessibleWhenUnlockedOnly boo
 		return nil, fmt.Errorf("error generating random private key")
 	}
 	defer C.CFRelease(C.CFTypeRef(privKey))
+
+	if C.SecKeyIsAlgorithmSupported(privKey, C.kSecKeyOperationTypeSign, requiredAlg) == 0 {
+		deleteSecKeyRef(privKey)
+		return nil, fmt.Errorf("generated %d-bit key does not support required signing algorithm", keySizeBits)
+	}
 
 	publicKey := C.SecKeyCopyPublicKey(privKey)
 	if publicKey == nilSecKey {
@@ -148,10 +175,16 @@ func FindPubKey(label, tag string, hash []byte) ([]byte, error) {
 	return nil, err
 }
 
-// SignWithKey signs arbitrary data pointed to by data with the key described by
-// label and tag. Returns the signed data.
+// SignWithKey signs arbitrary data pointed to by digest with the key described by
+// label and tag using the ECDSA digest algorithm matching hashFunc (or the generic
+// X962 digest algorithm when hashFunc is 0). Returns the signed data.
 // hash is the SHA1 of the key. Can be nil.
-func SignWithKey(label, tag string, hash, digest []byte) ([]byte, error) {
+func SignWithKey(label, tag string, hash, digest []byte, hashFunc crypto.Hash) ([]byte, error) {
+	alg, err := secKeySignAlgorithm(hashFunc)
+	if err != nil {
+		return nil, err
+	}
+
 	key, err := fetchSEPrivKey(label, tag, hash)
 	if err != nil {
 		return nil, err
@@ -165,7 +198,7 @@ func SignWithKey(label, tag string, hash, digest []byte) ([]byte, error) {
 	defer C.CFRelease(C.CFTypeRef(cfDigest))
 
 	var eref C.CFErrorRef
-	signature := C.SecKeyCreateSignature(key, C.kSecKeyAlgorithmECDSASignatureDigestX962, cfDigest, &eref)
+	signature := C.SecKeyCreateSignature(key, alg, cfDigest, &eref)
 	if err := goError(eref); err != nil {
 		C.CFRelease(C.CFTypeRef(eref))
 		return nil, err
@@ -179,6 +212,21 @@ func SignWithKey(label, tag string, hash, digest []byte) ([]byte, error) {
 		unsafe.Pointer(C.CFDataGetBytePtr(signature)),
 		C.int(C.CFDataGetLength(signature)),
 	), nil
+}
+
+func secKeySignAlgorithm(hashFunc crypto.Hash) (C.SecKeyAlgorithm, error) {
+	switch hashFunc {
+	case 0:
+		return C.kSecKeyAlgorithmECDSASignatureDigestX962, nil
+	case crypto.SHA256:
+		return C.kSecKeyAlgorithmECDSASignatureDigestX962SHA256, nil
+	case crypto.SHA384:
+		return C.kSecKeyAlgorithmECDSASignatureDigestX962SHA384, nil
+	case crypto.SHA512:
+		return C.kSecKeyAlgorithmECDSASignatureDigestX962SHA512, nil
+	default:
+		return 0, fmt.Errorf("unsupported hash algorithm: %v", hashFunc)
+	}
 }
 
 func deleteSecKeyRef(key C.SecKeyRef) {
@@ -319,6 +367,15 @@ func newCFData(d []byte) (C.CFDataRef, error) {
 		return ref, fmt.Errorf("error creating CFData")
 	}
 
+	return ref, nil
+}
+
+func newCFNumber(n int) (C.CFNumberRef, error) {
+	v := C.int(n)
+	ref := C.CFNumberCreate(C.kCFAllocatorDefault, C.kCFNumberIntType, unsafe.Pointer(&v))
+	if ref == nilCFNumber {
+		return ref, fmt.Errorf("error creating CFNumber")
+	}
 	return ref, nil
 }
 
